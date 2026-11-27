@@ -491,6 +491,7 @@
     root.append(voiceScreen);
 
     async function transcribeAudio(blob) {
+      if (!blob?.size || blob.size > 3 * 1024 * 1024) throw new Error("Voice recordings must be under 3 MB. Try a shorter recording.");
       const b64 = await blobToBase64(blob);
       const response = await fetch("/api/transcribe", { method: "POST", headers: { "Content-Type": "application/json", ...(await apiAuthHeaders()) }, body: JSON.stringify({ audio: b64, mimeType: blob.type || "audio/webm" }) });
       const data = await response.json(); if (!response.ok) throw new Error(data.error || "Voice transcription failed.");
@@ -799,7 +800,7 @@
       };
       const allowed = f.type.startsWith("image/") || f.type === "application/pdf" || /\.(txt|md|docx)$/i.test(f.name);
       if (!allowed) { R.toast("Choose an image, PDF, DOCX, TXT or Markdown file.", { icon: "info" }); return; }
-      if (f.size > 12 * 1024 * 1024) { R.toast("Please keep attachments under 12 MB.", { icon: "info" }); return; }
+      if (f.size > 3 * 1024 * 1024) { R.toast("Please keep attachments under 3 MB.", { icon: "info" }); return; }
       const r = new FileReader(); r.onload = () => done(r.result); r.readAsDataURL(f);
       file.value = "";
     });

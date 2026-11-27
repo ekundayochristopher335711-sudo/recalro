@@ -171,7 +171,7 @@
     { id: "vault-5", name: "Curator", desc: "Save 5 items to your Knowledge Vault.", icon: "archive", gems: 20, metric: (s) => s.vaultSaved, target: 5 },
     { id: "explainer", name: "Teach It Back", desc: "Explain a concept in your own words.", icon: "quote", gems: 15, metric: (s) => s.explanations, target: 1 },
     { id: "module-master", name: "Module Mastered", desc: "Reach 80% mastery in any module.", icon: "map", gems: 30, metric: (s) => s.modulesMastered, target: 1 },
-    { id: "social", name: "Better Together", desc: "Join a study group.", icon: "users", gems: 10, metric: (s) => s.groups, target: 1 },
+    { id: "social", name: "Study Goal Setter", desc: "Create a personal study goal.", icon: "target", gems: 10, metric: (s) => s.groups, target: 1 },
   ];
   // Daily quest pool: progress is counted from today's recorded activity.
   C.questPool = [

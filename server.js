@@ -7,7 +7,10 @@ const crypto = require('crypto');
 
 const PORT = Number(process.env.PORT || 8000);
 const PUBLIC_DIR = __dirname;
-const MAX_BODY = 16 * 1024 * 1024;
+// Base64 expands file bytes by roughly one third. Keep the raw upload cap at
+// 3 MiB so the encoded JSON request stays below Vercel's standard 4.5 MB limit.
+const MAX_UPLOAD_BYTES = 3 * 1024 * 1024;
+const MAX_BODY = Math.floor(4.25 * 1024 * 1024);
 const MIME_TYPES = { '.html':'text/html; charset=utf-8','.css':'text/css; charset=utf-8','.js':'application/javascript; charset=utf-8','.json':'application/json; charset=utf-8','.png':'image/png','.jpg':'image/jpeg','.jpeg':'image/jpeg','.webp':'image/webp','.mp4':'video/mp4','.svg':'image/svg+xml','.ico':'image/x-icon','.woff2':'font/woff2' };
 const institutionCache = new Map();
 const COUNTRY_CODES = { Nigeria:'NG', Ghana:'GH', Kenya:'KE', 'South Africa':'ZA', 'United Kingdom':'GB', 'United States':'US', Canada:'CA', India:'IN' };
@@ -42,7 +45,7 @@ function readBody(req) {
     req.on('data', c => {
       size += c.length;
       if (size > MAX_BODY) {
-        reject(Object.assign(new Error('Request is too large. Keep uploads under 12 MB.'), { status:413 }));
+        reject(Object.assign(new Error('Request is too large. Keep attachments under 3 MB.'), { status:413 }));
         req.destroy();
       } else chunks.push(c);
     });
@@ -67,6 +70,48 @@ async function requireSupabaseUser(req, res) {
   const response = await fetch(`${config.url}/auth/v1/user`, { headers:{ apikey:config.key, Authorization:`Bearer ${token}` } });
   if (!response.ok) { json(res, 401, { error:'Your session has expired. Sign in again to continue.' }); return null; }
   return response.json();
+}
+function hasRecentSupabaseAuth(req, maxAgeSeconds = 300) {
+  const token = /^Bearer\s+(.+)$/i.exec(req.headers.authorization || '')?.[1] || '';
+  const payload = token.split('.')[1];
+  if (!payload) return false;
+  try {
+    const authTime = Number(JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')).auth_time);
+    const age = Date.now() / 1000 - authTime;
+    return Number.isFinite(authTime) && age >= 0 && age <= maxAgeSeconds;
+  } catch { return false; }
+}
+async function consumeAiQuota(req, res, feature) {
+  const config = supabaseConfig();
+  const token = /^Bearer\s+(.+)$/i.exec(req.headers.authorization || '')?.[1];
+  if (!config.url || !config.key || !token) {
+    json(res, 503, { error:'AI usage limits are not available right now. Please try again later.' });
+    return false;
+  }
+  let response;
+  try {
+    response = await fetch(`${config.url}/rest/v1/rpc/consume_ai_daily_quota`, {
+      method:'POST',
+      headers:{ apikey:config.key, Authorization:`Bearer ${token}`, 'Content-Type':'application/json' },
+      body:JSON.stringify({ p_feature:feature }),
+      signal:AbortSignal.timeout(5000),
+    });
+  } catch {
+    json(res, 503, { error:'AI usage limits are not available right now. Please try again later.' });
+    return false;
+  }
+  const data = await response.json().catch(() => null);
+  const result = Array.isArray(data) ? data[0] : null;
+  if (!response.ok || !result || typeof result.allowed !== 'boolean') {
+    console.error(JSON.stringify({ event:'recalro_ai_quota_check_failed', feature, status:response.status }));
+    json(res, 503, { error:'AI usage limits are not available right now. Please try again later.' });
+    return false;
+  }
+  if (!result.allowed) {
+    json(res, 429, { error:'You have reached today’s limit for this AI feature. It resets at 00:00 UTC.', code:'DAILY_AI_LIMIT', remaining:0, dailyLimit:result.daily_limit });
+    return false;
+  }
+  return true;
 }
 async function openai(pathname, options) { const r = await fetch(`https://api.openai.com/v1/${pathname}`, { ...options, headers: { Authorization:`Bearer ${process.env.OPENAI_API_KEY}`, ...(options.headers || {}) } }); const data = await r.json().catch(() => ({})); if (!r.ok) throw new Error(data.error?.message || `OpenAI request failed (${r.status}).`); return data; }
 function extractDocxText(buffer) {
@@ -197,7 +242,7 @@ async function handleRequest(req, res) {
       const content = [{ type:'input_text', text:message }];
       if (body.attachment?.data) {
         const a = body.attachment, parts = dataUrlParts(a.data);
-        if (parts.buffer.length > 12*1024*1024) return json(res,413,{error:'Attachment exceeds the 12 MB limit.'});
+        if (parts.buffer.length > MAX_UPLOAD_BYTES) return json(res,413,{error:'Attachment exceeds the 3 MB limit.'});
         if (parts.mime.startsWith('image/')) content.push({ type:'input_image', image_url:a.data, detail:'high' });
         else if (parts.mime === 'application/pdf') content.push({ type:'input_file', filename:String(a.name || 'study-material.pdf'), file_data:a.data });
         else if (parts.mime.startsWith('text/') || /\.(txt|md)$/i.test(a.name || '')) {
@@ -218,6 +263,7 @@ async function handleRequest(req, res) {
       const detailedRequest = /\b(detailed|in depth|in-depth|comprehensive|step by step|step-by-step|show your work|show all workings|full explanation)\b/i.test(message);
       const outputLimits = { ask:900, simple:900, notes:1200, summary:1200, quiz:700, steps:1800 };
       let outputLimit = detailedRequest ? 1800 : outputLimits[mode];
+      if (!await consumeAiQuota(req, res, 'tutor')) return;
       const request = (maxOutputTokens) => openai('responses', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({ model, instructions, input, max_output_tokens:maxOutputTokens }) });
       let result = await request(outputLimit);
       logOpenAiUsage('tutor', model, result);
@@ -237,6 +283,7 @@ async function handleRequest(req, res) {
       const body = await readBody(req);
       const sdp = String(body.sdp || '');
       if (!sdp.trim() || sdp.length > 64*1024) return json(res,400,{error:'A valid voice connection offer is required.'});
+      if (!await consumeAiQuota(req, res, 'voice_session')) return;
       const subject = String(body.subject || 'general learning').slice(0,120).replace(/[\r\n]/g,' ');
       const history = selectTutorHistory(body.history, '', { maxMessages:6, maxChars:6600, perMessage:1100, recentCount:6 }).map(m => `${m.role === 'assistant' ? 'Recalro' : 'Learner'}: ${m.content}`).join('\n');
       const instructions = `You are Recalro, a warm, accurate academic tutor in a natural spoken conversation. The learner is studying ${subject}. Keep each first response brief and conversational (usually 2–4 short sentences), then let the learner guide the depth. Use the language the learner speaks. Explain clearly, ask a helpful follow-up when useful, and preserve context across turns. Do not use Markdown, stage directions, or announce that you are an AI. Never invent facts or claim to have searched the web. If an idea is uncertain, say so plainly.${history ? `\\n\\nRecent conversation for context:\\n${history}` : ''}`;
@@ -283,7 +330,8 @@ async function handleRequest(req, res) {
       if (!requireKey(res)) return;
       if (!await requireSupabaseUser(req, res)) return;
       const body = await readBody(req); const audio = Buffer.from(String(body.audio || ''),'base64');
-      if (!audio.length || audio.length > 12*1024*1024) return json(res,400,{error:'Audio is empty or exceeds the upload limit.'});
+      if (!audio.length || audio.length > MAX_UPLOAD_BYTES) return json(res,400,{error:'Audio is empty or exceeds the 3 MB upload limit.'});
+      if (!await consumeAiQuota(req, res, 'transcribe')) return;
       const mime = String(body.mimeType || 'audio/webm').split(';')[0]; const ext = mime.includes('mp4') ? 'm4a' : mime.includes('ogg') ? 'ogg' : mime.includes('wav') ? 'wav' : 'webm';
       const form = new FormData(); form.append('file', new Blob([audio],{type:mime}),`voice.${ext}`); form.append('model',process.env.OPENAI_TRANSCRIBE_MODEL || 'gpt-4o-mini-transcribe');
       const result = await openai('audio/transcriptions',{method:'POST',body:form});
@@ -294,9 +342,28 @@ async function handleRequest(req, res) {
       if (!await requireSupabaseUser(req, res)) return;
       const body = await readBody(req); const text = String(body.text || '').slice(0,4000);
       if (!text.trim()) return json(res,400,{error:'There is no text to read aloud.'});
+      if (!await consumeAiQuota(req, res, 'speech')) return;
       const speech = await fetch('https://api.openai.com/v1/audio/speech',{method:'POST',headers:{Authorization:`Bearer ${process.env.OPENAI_API_KEY}`,'Content-Type':'application/json'},body:JSON.stringify({model:process.env.OPENAI_TTS_MODEL || 'gpt-4o-mini-tts',voice:'alloy',input:text,response_format:'mp3'})});
       if (!speech.ok) { const e=await speech.json().catch(()=>({})); throw new Error(e.error?.message || `Speech request failed (${speech.status}).`); }
       const audio = Buffer.from(await speech.arrayBuffer()); res.writeHead(200,{'Content-Type':'audio/mpeg','Content-Length':audio.length,'Cache-Control':'no-store'}); return res.end(audio);
+    }
+    if (req.method === 'DELETE' && url.pathname === '/api/account/delete') {
+      const user = await requireSupabaseUser(req, res);
+      if (!user) return;
+      if (!hasRecentSupabaseAuth(req)) return json(res,403,{error:'For account security, confirm your password again before deleting your account.'});
+      const adminKey = process.env.SUPABASE_SERVICE_ROLE_KEY?.trim();
+      if (!adminKey) return json(res,503,{error:'Account deletion is not configured yet. Contact info@recalro.com for help.'});
+      const config = supabaseConfig();
+      const response = await fetch(`${config.url}/auth/v1/admin/users/${encodeURIComponent(user.id)}`, {
+        method:'DELETE',
+        headers:{ apikey:adminKey, Authorization:`Bearer ${adminKey}` },
+        signal:AbortSignal.timeout(10000),
+      });
+      if (!response.ok) {
+        console.error(JSON.stringify({ event:'recalro_account_delete_failed', status:response.status }));
+        return json(res,502,{error:'Your account could not be deleted right now. Please try again or contact support.'});
+      }
+      return json(res,200,{ok:true});
     }
     if (req.method !== 'GET' && req.method !== 'HEAD') return json(res,405,{error:'Method not allowed.'});
     let pathname = decodeURIComponent(url.pathname);
