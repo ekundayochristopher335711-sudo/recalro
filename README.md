@@ -6,7 +6,7 @@ Recalro is a responsive learning workspace built with semantic HTML, CSS and van
 
 1. Install Node.js 20.12 or newer.
 2. Copy `.env.example` to `.env` in the project root and configure the required services below.
-3. Run `npm run dev` and open `http://localhost:8000`.
+3. Run `npm run dev` from the project root, then open `http://localhost:8000` in your browser.
 
 The project has no frontend build step. Opening `index.html` directly does not provide the server APIs required for authentication and AI features.
 
